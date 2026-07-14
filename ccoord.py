@@ -7,6 +7,7 @@ It gives independently-launched CC sessions a shared, live awareness of each oth
   - what task each agent owns
   - which files each agent has claimed (advisory — never blocks)
   - an append-only decision log so agents inherit each other's choices
+  - a dedicated git worktree per agent, assigned automatically (mandatory by default)
 
 Design notes
 ------------
@@ -14,16 +15,25 @@ Design notes
   SAME path for every worktree of a repo. So agents in separate worktrees and agents
   in the same checkout all share one registry with zero config. Override with
   $CC_COORD_DIR if you want it elsewhere (e.g. across unrelated repos).
-* Enforcement is ADVISORY: claims produce warnings, never hard blocks. A stale claim
+* File claims are ADVISORY: they produce warnings, never hard blocks. A stale claim
   can never wedge another agent.
+* Worktree isolation is ENFORCED, not advisory. Every session that starts outside an
+  existing cc-coord worktree gets one created for it (a sibling directory, its own
+  branch) at SessionStart, and PreToolUse then DENIES Edit/Write/MultiEdit/
+  NotebookEdit calls that target a path outside that assigned worktree. This is what
+  actually prevents two agents from editing the same physical checkout at once —
+  claims alone only ever warned about it after the fact. Opt out with
+  $CC_COORD_AUTO_WORKTREE=0 (falls back to the old shared-checkout + advisory-claims
+  behavior).
 * No daemon. State is plain files; concurrency is handled with atomic writes and
   per-claim files so agents rarely contend.
 
 Subcommands (most are meant to be wired to Claude Code hooks; some are for humans):
   status                      Human-readable view of active agents, claims, decisions.
   decide "<text>"             Record an architectural decision into the shared log.
-  hook-session-start          (SessionStart hook) register + emit context to the agent.
-  hook-pre-tool               (PreToolUse hook)  warn if a file is claimed by another.
+  hook-session-start          (SessionStart hook) register, assign a worktree, emit context.
+  hook-pre-tool               (PreToolUse hook)  deny edits outside the assigned worktree;
+                               warn if a file is claimed by another agent.
   hook-post-tool              (PostToolUse hook) claim touched file + refresh heartbeat.
   task "<text>"               Set/replace this agent's current task description.
 
@@ -34,6 +44,8 @@ import sys, os, json, time, hashlib, subprocess, glob
 
 STALE_SECONDS = 15 * 60          # an agent with no heartbeat within this window is "gone"
 DECISIONS_TAIL = 12              # how many recent decisions to surface on session start
+AUTO_WORKTREE = os.environ.get("CC_COORD_AUTO_WORKTREE", "1") != "0"
+WORKTREE_MARKER = ".cc-coord-worktree"   # dropped at the root of every ccoord-created worktree
 
 
 # ----------------------------------------------------------------------------- paths
@@ -79,6 +91,64 @@ def short(aid):
     return aid[:8]
 
 
+# ------------------------------------------------------------------------- worktrees
+
+def _git(args, cwd):
+    try:
+        return subprocess.check_output(["git"] + args, cwd=cwd,
+                                        stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return None
+
+
+def repo_toplevel(cwd):
+    return _git(["rev-parse", "--show-toplevel"], cwd)
+
+
+def current_branch(cwd):
+    b = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd)
+    return b if b and b != "HEAD" else None   # None on detached HEAD
+
+
+def is_ccoord_worktree(toplevel):
+    return toplevel and os.path.exists(os.path.join(toplevel, WORKTREE_MARKER))
+
+
+def ensure_worktree(aid, launch_cwd, toplevel):
+    """Assign this agent a dedicated worktree, creating one if needed. Idempotent:
+    reuses a previously-assigned worktree (from this agent's own record, or from a
+    matching directory already on disk) rather than creating duplicates. Returns the
+    assigned worktree path, or None if creation wasn't possible (e.g. not a git repo,
+    `git worktree add` failed) — callers should fall back to the shared checkout."""
+    existing = load_agent(aid)
+    if existing and existing.get("worktree") and os.path.isdir(existing["worktree"]):
+        return existing["worktree"]
+
+    reponame = os.path.basename(toplevel.rstrip("/"))
+    path = os.path.join(os.path.dirname(toplevel), "%s-agent-%s" % (reponame, short(aid)))
+    branch = "ccoord/agent-%s" % short(aid)
+
+    if os.path.isdir(path):
+        # Left over from an earlier run of this same agent id (e.g. a resumed
+        # session) — reuse it if it really is a worktree of this repo.
+        if is_ccoord_worktree(repo_toplevel(path) or ""):
+            return path
+        return None  # path collision with something unrelated; don't touch it
+
+    base_branch = current_branch(launch_cwd) or "HEAD"
+    out = _git(["worktree", "add", path, "-b", branch, base_branch], toplevel)
+    if out is None:
+        # Branch may already exist from a previous, since-removed worktree — retry
+        # by checking it out instead of creating it.
+        out = _git(["worktree", "add", path, branch], toplevel)
+    if out is None:
+        return None
+
+    atomic_write(os.path.join(path, WORKTREE_MARKER),
+                 json.dumps({"agent": aid, "created": now(), "source": toplevel}, indent=2))
+    return path
+
+
 # ----------------------------------------------------------------------------- io
 
 def atomic_write(path, data):
@@ -113,14 +183,16 @@ def save_agent(rec):
                  json.dumps(rec, indent=2))
 
 
-def touch(aid, cwd=None, task=None):
+def touch(aid, cwd=None, task=None, worktree=None):
     """Create/refresh this agent's heartbeat record."""
-    rec = load_agent(aid) or {"id": aid, "started": now(), "task": None, "cwd": None}
+    rec = load_agent(aid) or {"id": aid, "started": now(), "task": None, "cwd": None, "worktree": None}
     rec["last_seen"] = now()
     if cwd is not None:
         rec["cwd"] = cwd
     if task is not None:
         rec["task"] = task
+    if worktree is not None:
+        rec["worktree"] = worktree
     save_agent(rec)
     return rec
 
@@ -215,6 +287,20 @@ def read_hook():
         return {}
 
 
+def sync_cwd(hook):
+    """coord_dir()/repo_toplevel() key off the process's own cwd for their git
+    calls. Claude Code spawns hooks with cwd already set to the session's
+    directory, so this is normally a no-op — but chdir'ing explicitly to the
+    hook JSON's `cwd` removes any dependency on that assumption, so a mismatch
+    can't silently write one session's registry entries into another repo's."""
+    c = hook.get("cwd")
+    if c and os.path.isdir(c):
+        try:
+            os.chdir(c)
+        except OSError:
+            pass
+
+
 def emit_context(text, visible=None):
     """SessionStart: inject `text` into the agent's context (silent to the user),
     and optionally print `visible` to the user's terminal via systemMessage."""
@@ -245,6 +331,20 @@ def emit_pre_warning(text):
     print(json.dumps(out))
 
 
+def emit_pre_deny(text):
+    """PreToolUse: hard-block the tool call. Used only for the one case that isn't
+    advisory — an agent with an assigned worktree editing outside it."""
+    out = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": text,
+        },
+        "systemMessage": text,
+    }
+    print(json.dumps(out))
+
+
 # ------------------------------------------------------------------- subcommands
 
 def cmd_status():
@@ -256,8 +356,8 @@ def cmd_status():
     else:
         print("Active agents (%d):" % len(ags))
         for r in ags:
-            print("  • %s  task=%s  cwd=%s  (%s)" % (
-                short(r["id"]), r.get("task") or "—", r.get("cwd") or "—",
+            print("  • %s  task=%s  worktree=%s  (%s)" % (
+                short(r["id"]), r.get("task") or "—", r.get("worktree") or r.get("cwd") or "—",
                 ago(r.get("last_seen", 0))))
     cl = active_claims()
     if cl:
@@ -286,16 +386,74 @@ def cmd_task(text):
 
 def cmd_hook_session_start():
     hook = read_hook()
+    sync_cwd(hook)
     aid = agent_id(hook)
-    touch(aid, cwd=hook.get("cwd") or os.getcwd())
+    launch_cwd = hook.get("cwd") or os.getcwd()
+
+    # ── worktree assignment ──────────────────────────────────────────────
+    # Runs before touch()/active_agents() below so this agent's OWN record
+    # already carries its assigned worktree by the time we report on others.
+    worktree = None
+    worktree_note = None
+    toplevel = repo_toplevel(launch_cwd)
+    if AUTO_WORKTREE and toplevel:
+        if is_ccoord_worktree(toplevel):
+            worktree = toplevel   # already inside a previously-assigned worktree
+        else:
+            worktree = ensure_worktree(aid, launch_cwd, toplevel)
+            if worktree:
+                worktree_note = (
+                    "created" if not (load_agent(aid) or {}).get("worktree") else "reused"
+                )
+            # else: couldn't create one (e.g. `git worktree add` failed) — proceed
+            # in the shared checkout rather than blocking the session.
+
+    touch(aid, cwd=(worktree or launch_cwd), task=None, worktree=worktree)
     others = active_agents(exclude=aid)
+
     lines = []
+    banner_lines = []
+
+    if AUTO_WORKTREE and worktree and worktree != launch_cwd:
+        lines.append(
+            "<cc-coord-directive>IMPORTANT: Begin your FIRST response to the user "
+            "with this exact line, then continue normally:\n"
+            "\"📂 cc-coord: assigned dedicated worktree at %s — switching there for "
+            "all work this session.\"</cc-coord-directive>\n" % worktree
+        )
+        lines.append(
+            "cc-coord has assigned this session its OWN git worktree at:\n"
+            "  %s\n"
+            "on branch %s, so it can never collide with another agent editing the "
+            "same physical checkout (%s). This is enforced, not advisory: "
+            "Edit/Write/MultiEdit/NotebookEdit calls targeting a path outside "
+            "%s will be DENIED by the PreToolUse hook.\n\n"
+            "For the rest of this session: cd into that worktree first (e.g. run "
+            "bash commands with that as the working directory) and use it as the "
+            "repo root for every file operation — reads, edits, builds, tests, git "
+            "commands. When the work is ready, push/PR from there like any other "
+            "branch; the worktree is left in place after the session ends for "
+            "review or `git worktree remove` once merged." % (
+                worktree, current_branch(worktree) or "?", toplevel, worktree)
+        )
+        if worktree_note == "reused":
+            lines.append("(This worktree already existed from an earlier run of this "
+                         "same agent — reusing it rather than creating a duplicate.)")
+        banner_lines.append("📂 cc-coord: assigned worktree %s (branch %s)" % (
+            worktree, current_branch(worktree) or "?"))
+    elif AUTO_WORKTREE and toplevel and not worktree:
+        lines.append("⚠️ cc-coord: could not create a dedicated worktree for this "
+                     "session (`git worktree add` failed) — continuing in the shared "
+                     "checkout %s. File-claim warnings below are advisory only; take "
+                     "extra care coordinating with other active agents." % toplevel)
+        banner_lines.append("⚠️ cc-coord: worktree assignment failed — working in shared checkout.")
+
     if others:
         # Directive so the agent SURFACES this to the user in its first reply.
         # systemMessage rendering is unreliable across CC versions; the model's
         # own output is the one channel guaranteed to be visible.
-        lines.append("<cc-coord-directive>IMPORTANT: Begin your FIRST response to the "
-                     "user with this exact line, then continue normally:\n"
+        lines.append("<cc-coord-directive>IMPORTANT: Also include this line in your "
+                     "FIRST response to the user:\n"
                      "\"🤝 cc-coord: %d other Claude Code agent(s) active in this repo — "
                      "run `ccoord status` for details.\"</cc-coord-directive>\n"
                      % len(others))
@@ -304,8 +462,9 @@ def cmd_hook_session_start():
                      % len(others))
         for r in others:
             claimed = [c["file"] for c in active_claims() if c["agent"] == r["id"]]
-            lines.append("  • agent %s — task: %s%s" % (
+            lines.append("  • agent %s — task: %s%s%s" % (
                 short(r["id"]), r.get("task") or "(unset)",
+                ("; worktree: " + r["worktree"]) if r.get("worktree") else "",
                 ("; editing: " + ", ".join(os.path.relpath(f) for f in claimed[:8])) if claimed else ""))
     else:
         lines.append("No other Claude Code agents currently active in this repo.")
@@ -320,17 +479,17 @@ def cmd_hook_session_start():
 
     # Concise banner printed to the user's terminal (additionalContext is silent).
     if others:
-        banner = "🤝 cc-coord: %d other agent(s) active in this repo:" % len(others)
+        banner_lines.append("🤝 cc-coord: %d other agent(s) active in this repo:" % len(others))
         for r in others:
             claimed = [c["file"] for c in active_claims() if c["agent"] == r["id"]]
-            banner += "\n   • %s — %s%s" % (
+            banner_lines.append("   • %s — %s%s" % (
                 short(r["id"]), r.get("task") or "task unset",
-                (" [%d file(s) claimed]" % len(claimed)) if claimed else "")
+                (" [%d file(s) claimed]" % len(claimed)) if claimed else ""))
         if dec:
-            banner += "\n   %d shared decision(s) on record — run `ccoord status` to view." % len(dec)
+            banner_lines.append("   %d shared decision(s) on record — run `ccoord status` to view." % len(dec))
     else:
-        banner = "🤝 cc-coord: no other agents active in this repo right now."
-    emit_context("\n".join(lines), visible=banner)
+        banner_lines.append("🤝 cc-coord: no other agents active in this repo right now.")
+    emit_context("\n".join(lines), visible="\n".join(banner_lines))
 
 
 def _file_path_from_tool(hook):
@@ -338,13 +497,36 @@ def _file_path_from_tool(hook):
     return ti.get("file_path") or ti.get("path") or ti.get("notebook_path")
 
 
+def _under(path, root):
+    path = os.path.abspath(path)
+    root = os.path.abspath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
 def cmd_hook_pre_tool():
     hook = read_hook()
+    sync_cwd(hook)
     aid = agent_id(hook)
     fp = _file_path_from_tool(hook)
     if not fp:
         emit_pre_warning("")   # nothing to warn about; allow
         return
+    if not os.path.isabs(fp):
+        fp = os.path.join(hook.get("cwd") or os.getcwd(), fp)
+
+    # ── enforced: an agent with an assigned worktree may not edit outside it ──
+    me = load_agent(aid) or {}
+    worktree = me.get("worktree")
+    if AUTO_WORKTREE and worktree and not _under(fp, worktree):
+        emit_pre_deny(
+            "🚫 cc-coord: this session's dedicated worktree is %s — refusing to "
+            "edit %s, which is outside it. Work inside the assigned worktree "
+            "instead (that's what isolates this session from other active "
+            "agents). If this path genuinely needs to change outside the "
+            "worktree, that's a decision for the user to make explicitly, not "
+            "an automatic edit." % (worktree, fp))
+        return
+
     owner = claim_owner(fp)
     if owner and owner["agent"] != aid:
         oa = load_agent(owner["agent"]) or {}
@@ -361,6 +543,7 @@ def cmd_hook_pre_tool():
 def cmd_hook_session_end():
     """SessionEnd: deregister this agent and release its file claims immediately."""
     hook = read_hook()
+    sync_cwd(hook)
     aid = agent_id(hook)
     try:
         os.remove(os.path.join(agents_dir(), aid + ".json"))
@@ -377,6 +560,7 @@ def cmd_hook_session_end():
 
 def cmd_hook_post_tool():
     hook = read_hook()
+    sync_cwd(hook)
     aid = agent_id(hook)
     touch(aid, cwd=hook.get("cwd") or os.getcwd())
     fp = _file_path_from_tool(hook)

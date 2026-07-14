@@ -8,16 +8,17 @@ When you open Claude Code in two or more terminals (or in separate git worktrees
 
 cc-coord fixes that. Every session:
 
+- Gets its own dedicated git worktree, created automatically the moment it starts. This is enforced, not advisory — the session is physically unable to edit files outside its worktree, so two sessions can never touch the same physical checkout at once.
 - Registers itself when it starts, so the others can see it.
-- Sees who else is active, what task they are on, and which files they have claimed.
+- Sees who else is active, what task they are on, which worktree they're in, and which files they have claimed.
 - Inherits a shared list of decisions, so all sessions follow the same choices.
-- Gets a warning before editing a file another live session is already working on. The warning is advisory only. It never blocks you.
+- Gets a warning before editing a file another live session is also working on (in its own worktree) — a heads-up that the same lines may be touched, not something the worktree isolation catches. This warning is advisory only; it never blocks you.
 
 There is no server and no background process. The state is just plain files kept inside the repo's git folder.
 
 ## Why use it
 
-Tools that manage many Claude Code sessions (worktree managers and similar) keep the sessions apart on separate branches and merge later. They do not give the sessions any live awareness of each other. cc-coord adds that missing piece, and it works whether you use separate worktrees or a single checkout.
+Tools that manage many Claude Code sessions (worktree managers and similar) keep the sessions apart on separate branches and merge later, but usually require you to launch each session already inside its own worktree — and they give the sessions no live awareness of each other once running. cc-coord does the worktree separation *for* you automatically at session start, and adds the live-awareness layer on top: who's active, what they're doing, which files they've touched, and a shared decision log.
 
 ## How it works
 
@@ -25,12 +26,22 @@ The shared state lives at `git rev-parse --git-common-dir`/cc-coord. That path i
 
 ```
 <git folder>/cc-coord/
-  agents/<id>.json     who is active: id, task, working dir, last seen
+  agents/<id>.json     who is active: id, task, worktree, working dir, last seen
   claims/<hash>.json   which file is claimed by which session
   decisions.log        shared list of decisions, one per line
 ```
 
-A session is treated as gone once it stops sending heartbeats (15 minutes by default), or right away when it ends.
+A session is treated as gone once it stops sending heartbeats (15 minutes by default), or right away when it ends. Ending a session deregisters the agent and releases its claims, but its worktree is left on disk — inspect it, open a PR from it, or `git worktree remove` it once you're done.
+
+### Mandatory per-agent worktrees
+
+At `SessionStart`, cc-coord checks whether the session is already inside a worktree it previously created (a `.cc-coord-worktree` marker file at the worktree root). If not, it creates a sibling directory (`<repo>-agent-<id>`) on a new branch (`ccoord/agent-<id>`) off whatever branch the session launched from, and assigns it to that session.
+
+From then on, `PreToolUse` **denies** any `Edit`/`Write`/`MultiEdit`/`NotebookEdit` call targeting a path outside the assigned worktree — this is the one place cc-coord actually blocks instead of just warning, because it's the one failure mode (two agents editing the same physical checkout) that a warning arrives too late to prevent. The agent is told about its assigned worktree in its first reply and instructed to treat it as the repo root for the rest of the session.
+
+Note the enforcement only covers the four hooked tools — a file written via a raw shell command (`Bash`) targeting a path outside the worktree isn't intercepted. Resuming a session (same agent id) reuses its existing worktree rather than creating a duplicate.
+
+Opt out with `CC_COORD_AUTO_WORKTREE=0` to fall back to the pre-worktree behavior (all sessions share one checkout, file claims are advisory only).
 
 ## Install
 
@@ -67,10 +78,11 @@ Setting a task is worth doing early. It turns a blank "agent active" line into s
 
 ## Settings you can change
 
-Both are near the top of `ccoord.py`:
+Near the top of `ccoord.py`, or via environment variable where noted:
 
 - `STALE_SECONDS` (default 900): how long with no activity before a session is treated as gone.
 - `DECISIONS_TAIL` (default 12): how many recent decisions to show on startup.
+- `CC_COORD_AUTO_WORKTREE` (env, default on — set to `0` to disable): whether new sessions get a dedicated worktree automatically.
 
 ## Requirements
 
