@@ -7,7 +7,8 @@ It gives independently-launched CC sessions a shared, live awareness of each oth
   - what task each agent owns
   - which files each agent has claimed (advisory — never blocks)
   - an append-only decision log so agents inherit each other's choices
-  - a dedicated git worktree per agent, assigned automatically (mandatory by default)
+  - a dedicated git worktree assigned automatically the moment two agents would
+    otherwise collide in the same checkout
 
 Design notes
 ------------
@@ -17,14 +18,17 @@ Design notes
   $CC_COORD_DIR if you want it elsewhere (e.g. across unrelated repos).
 * File claims are ADVISORY: they produce warnings, never hard blocks. A stale claim
   can never wedge another agent.
-* Worktree isolation is ENFORCED, not advisory. Every session that starts outside an
-  existing cc-coord worktree gets one created for it (a sibling directory, its own
-  branch) at SessionStart, and PreToolUse then DENIES Edit/Write/MultiEdit/
-  NotebookEdit calls that target a path outside that assigned worktree. This is what
-  actually prevents two agents from editing the same physical checkout at once —
-  claims alone only ever warned about it after the fact. Opt out with
+* Worktree isolation is ENFORCED, not advisory, but only created ON CONTENTION: a
+  solo session just uses the checkout it launched in, zero overhead. The moment a
+  SECOND agent starts while another is already sitting directly in that checkout
+  (no worktree of its own), the newcomer gets one created for it (a sibling
+  directory, its own branch) at SessionStart — the first agent is never moved
+  mid-session. From then on PreToolUse DENIES Edit/Write/MultiEdit/NotebookEdit
+  calls that target a path outside the assigned worktree. This is what actually
+  prevents two agents from editing the same physical checkout at once — claims
+  alone only ever warned about it after the fact. Opt out entirely with
   $CC_COORD_AUTO_WORKTREE=0 (falls back to the old shared-checkout + advisory-claims
-  behavior).
+  behavior even under contention).
 * No daemon. State is plain files; concurrency is handled with atomic writes and
   per-claim files so agents rarely contend.
 
@@ -393,20 +397,33 @@ def cmd_hook_session_start():
     # ── worktree assignment ──────────────────────────────────────────────
     # Runs before touch()/active_agents() below so this agent's OWN record
     # already carries its assigned worktree by the time we report on others.
+    #
+    # A worktree is only created on CONTENTION: when another active agent is
+    # already sitting directly in this repo's shared checkout (no worktree of
+    # its own). A solo session just uses the checkout it launched in — zero
+    # overhead when nobody else is around. The moment a second agent shows up
+    # while the first has no worktree, the newcomer gets isolated; the first
+    # agent keeps whatever it already had (never moved mid-session). Once an
+    # agent HAS been assigned a worktree, it keeps reusing that same one on
+    # every subsequent SessionStart (e.g. a resumed session), regardless of
+    # contention at that moment — consistency over re-litigating the decision.
     worktree = None
-    worktree_note = None
+    reason = None   # "already-inside" | "resumed" | "created" | "creation-failed" | None (no contention)
     toplevel = repo_toplevel(launch_cwd)
-    if AUTO_WORKTREE and toplevel:
-        if is_ccoord_worktree(toplevel):
-            worktree = toplevel   # already inside a previously-assigned worktree
-        else:
+    prior = load_agent(aid)
+    prior_worktree = prior.get("worktree") if prior else None
+
+    if is_ccoord_worktree(toplevel):
+        worktree, reason = toplevel, "already-inside"   # already inside a previously-assigned worktree
+    elif prior_worktree and os.path.isdir(prior_worktree):
+        worktree, reason = prior_worktree, "resumed"     # resumed session — stick with its assignment
+    elif AUTO_WORKTREE and toplevel:
+        contested = any(not r.get("worktree") for r in active_agents(exclude=aid))
+        if contested:
             worktree = ensure_worktree(aid, launch_cwd, toplevel)
-            if worktree:
-                worktree_note = (
-                    "created" if not (load_agent(aid) or {}).get("worktree") else "reused"
-                )
-            # else: couldn't create one (e.g. `git worktree add` failed) — proceed
-            # in the shared checkout rather than blocking the session.
+            reason = "created" if worktree else "creation-failed"
+            # "creation-failed": `git worktree add` itself failed — proceed in the
+            # shared checkout rather than blocking the session.
 
     touch(aid, cwd=(worktree or launch_cwd), task=None, worktree=worktree)
     others = active_agents(exclude=aid)
@@ -414,7 +431,12 @@ def cmd_hook_session_start():
     lines = []
     banner_lines = []
 
-    if AUTO_WORKTREE and worktree and worktree != launch_cwd:
+    if worktree and worktree != launch_cwd:
+        # reason is "created" or "resumed" here — "already-inside" never differs
+        # from launch_cwd, so it can't reach this branch.
+        why = ("another agent is already working directly in this checkout"
+               if reason == "created" else
+               "that's where this same agent's earlier session left off")
         lines.append(
             "<cc-coord-directive>IMPORTANT: Begin your FIRST response to the user "
             "with this exact line, then continue normally:\n"
@@ -424,8 +446,8 @@ def cmd_hook_session_start():
         lines.append(
             "cc-coord has assigned this session its OWN git worktree at:\n"
             "  %s\n"
-            "on branch %s, so it can never collide with another agent editing the "
-            "same physical checkout (%s). This is enforced, not advisory: "
+            "on branch %s (%s), so it can never collide with another agent editing "
+            "the same physical checkout (%s). This is enforced, not advisory: "
             "Edit/Write/MultiEdit/NotebookEdit calls targeting a path outside "
             "%s will be DENIED by the PreToolUse hook.\n\n"
             "For the rest of this session: cd into that worktree first (e.g. run "
@@ -434,19 +456,20 @@ def cmd_hook_session_start():
             "commands. When the work is ready, push/PR from there like any other "
             "branch; the worktree is left in place after the session ends for "
             "review or `git worktree remove` once merged." % (
-                worktree, current_branch(worktree) or "?", toplevel, worktree)
+                worktree, current_branch(worktree) or "?", why, toplevel, worktree)
         )
-        if worktree_note == "reused":
-            lines.append("(This worktree already existed from an earlier run of this "
-                         "same agent — reusing it rather than creating a duplicate.)")
         banner_lines.append("📂 cc-coord: assigned worktree %s (branch %s)" % (
             worktree, current_branch(worktree) or "?"))
-    elif AUTO_WORKTREE and toplevel and not worktree:
-        lines.append("⚠️ cc-coord: could not create a dedicated worktree for this "
-                     "session (`git worktree add` failed) — continuing in the shared "
-                     "checkout %s. File-claim warnings below are advisory only; take "
-                     "extra care coordinating with other active agents." % toplevel)
+    elif reason == "creation-failed":
+        lines.append("⚠️ cc-coord: another agent is already active in this shared "
+                     "checkout, and creating a dedicated worktree for this session "
+                     "failed (`git worktree add` errored) — continuing in the shared "
+                     "checkout %s anyway. File-claim warnings below are advisory "
+                     "only; take extra care coordinating with the other agent, since "
+                     "nothing will block you from editing the same files." % toplevel)
         banner_lines.append("⚠️ cc-coord: worktree assignment failed — working in shared checkout.")
+    # else: no contention and no prior assignment — this session just uses the
+    # checkout it launched in, silently, with zero worktree overhead.
 
     if others:
         # Directive so the agent SURFACES this to the user in its first reply.

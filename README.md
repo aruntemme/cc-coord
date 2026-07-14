@@ -8,7 +8,7 @@ When you open Claude Code in two or more terminals (or in separate git worktrees
 
 cc-coord fixes that. Every session:
 
-- Gets its own dedicated git worktree, created automatically the moment it starts. This is enforced, not advisory — the session is physically unable to edit files outside its worktree, so two sessions can never touch the same physical checkout at once.
+- Gets its own dedicated git worktree the moment it would otherwise collide with another active session. A solo session just uses the checkout it launched in, no overhead; the moment a second agent shows up while the first has no worktree, the newcomer is isolated automatically. This is enforced, not advisory — once assigned, that session is physically unable to edit files outside its worktree.
 - Registers itself when it starts, so the others can see it.
 - Sees who else is active, what task they are on, which worktree they're in, and which files they have claimed.
 - Inherits a shared list of decisions, so all sessions follow the same choices.
@@ -33,15 +33,22 @@ The shared state lives at `git rev-parse --git-common-dir`/cc-coord. That path i
 
 A session is treated as gone once it stops sending heartbeats (15 minutes by default), or right away when it ends. Ending a session deregisters the agent and releases its claims, but its worktree is left on disk — inspect it, open a PR from it, or `git worktree remove` it once you're done.
 
-### Mandatory per-agent worktrees
+### Per-agent worktrees, created on contention
 
-At `SessionStart`, cc-coord checks whether the session is already inside a worktree it previously created (a `.cc-coord-worktree` marker file at the worktree root). If not, it creates a sibling directory (`<repo>-agent-<id>`) on a new branch (`ccoord/agent-<id>`) off whatever branch the session launched from, and assigns it to that session.
+At `SessionStart`, cc-coord decides whether this session needs its own worktree:
 
-From then on, `PreToolUse` **denies** any `Edit`/`Write`/`MultiEdit`/`NotebookEdit` call targeting a path outside the assigned worktree — this is the one place cc-coord actually blocks instead of just warning, because it's the one failure mode (two agents editing the same physical checkout) that a warning arrives too late to prevent. The agent is told about its assigned worktree in its first reply and instructed to treat it as the repo root for the rest of the session.
+1. Already inside a worktree it previously assigned (a `.cc-coord-worktree` marker file at the worktree root)? Keep using it.
+2. This same agent id was assigned a worktree in an earlier (e.g. resumed) session, and it still exists on disk? Keep using it — consistency over re-litigating the decision.
+3. Otherwise: is another active agent currently sitting directly in this checkout (no worktree of its own)? Only then does cc-coord create one — a sibling directory (`<repo>-agent-<id>`) on a new branch (`ccoord/agent-<id>`) off whatever branch this session launched from.
+4. No contention and no prior assignment: this session just uses the checkout it launched in, silently, with zero worktree overhead.
 
-Note the enforcement only covers the four hooked tools — a file written via a raw shell command (`Bash`) targeting a path outside the worktree isn't intercepted. Resuming a session (same agent id) reuses its existing worktree rather than creating a duplicate.
+The first agent into a repo therefore always stays in the main checkout — worktrees only appear for whichever agent shows up *while* another is already there. Once that first agent's session ends, the next agent to start is "first" again and also skips worktree creation, unless a third agent is concurrently active by then.
 
-Opt out with `CC_COORD_AUTO_WORKTREE=0` to fall back to the pre-worktree behavior (all sessions share one checkout, file claims are advisory only).
+From then on, `PreToolUse` **denies** any `Edit`/`Write`/`MultiEdit`/`NotebookEdit` call targeting a path outside an assigned worktree — this is the one place cc-coord actually blocks instead of just warning, because it's the one failure mode (two agents editing the same physical checkout) that a warning arrives too late to prevent. The agent is told about its assigned worktree in its first reply and instructed to treat it as the repo root for the rest of the session.
+
+Note the enforcement only covers the four hooked tools — a file written via a raw shell command (`Bash`) targeting a path outside the worktree isn't intercepted.
+
+Opt out with `CC_COORD_AUTO_WORKTREE=0` to disable worktree creation entirely, even under contention (falls back to the old shared-checkout + advisory-only-claims behavior). This does not un-assign a worktree a session already has — it only stops new ones from being created.
 
 ## Install
 
@@ -82,7 +89,7 @@ Near the top of `ccoord.py`, or via environment variable where noted:
 
 - `STALE_SECONDS` (default 900): how long with no activity before a session is treated as gone.
 - `DECISIONS_TAIL` (default 12): how many recent decisions to show on startup.
-- `CC_COORD_AUTO_WORKTREE` (env, default on — set to `0` to disable): whether new sessions get a dedicated worktree automatically.
+- `CC_COORD_AUTO_WORKTREE` (env, default on — set to `0` to disable): whether a worktree can be created at all when contention is detected. Solo sessions never create one regardless of this setting.
 
 ## Requirements
 
